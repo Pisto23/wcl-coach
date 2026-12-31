@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from typing import Callable, Iterator
 
+from . import eggs
 from .analysis import INFO, Finding, Settings, run_all
 from .api import WCLError
 from .fetch import Fetcher, Fight, PlayerFight
@@ -100,6 +101,24 @@ def raid_fights(fx: Fetcher, code: str, fights: list[Fight], settings: RaidSetti
         until = lost_at(fight, players, deaths, settings)
         rf = fx.raid_fight(code, fight, players, deaths, until=until, ability_names=names)
         yield analyze_fight(rf, settings)
+
+
+def egg_fights(fx: Fetcher, code: str, fights: list[Fight], log: Log) -> Iterator[eggs.EggFight]:
+    """Ula'tek: early-hatched eggs per pull. Fights without eggs (other bosses) are skipped."""
+    rep = fx.report(code)  # cached – only for the player names
+    names = {a["id"]: a["name"] for a in (rep.get("masterData") or {}).get("actors") or []}
+    abilities = fx.ability_names(code)
+    for fight in fights:
+        log(f"→ {fight.name} (#{fight.id})")
+        debuffs = fx.debuffs_of(code, fight, eggs.AURAS)
+        if not any(e.get("abilityGameID") == eggs.SHELL for e in debuffs):
+            log("  übersprungen: keine Eier")
+            continue
+
+        def window(t: float, fight: Fight = fight) -> list[dict]:
+            return fx.positions(code, fight, t - eggs.WINDOW_BEFORE_MS, t + eggs.WINDOW_AFTER_MS)
+
+        yield eggs.analyze_fight(fight, debuffs, window, names, abilities)
 
 
 def load_breakdown(fx: Fetcher, code: str, reports: list[FightReport], name: str) -> int:

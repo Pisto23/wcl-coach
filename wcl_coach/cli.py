@@ -16,12 +16,13 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from . import eggs
 from .analysis import SEVERITY_LABEL, Settings
 from .api import CONFIG_ENV, SITES, WCLClient, WCLError
 from .fetch import Fetcher, parse_report_ref
-from .pipeline import player_fights, raid_fights, recurring, select_fights
+from .pipeline import egg_fights, player_fights, raid_fights, recurring, select_fights
 from .raid import RaidSettings
-from .render import md_severity, raid_summary, to_markdown, to_terminal
+from .render import eggs_summary, md_severity, raid_summary, to_markdown, to_terminal
 
 REPORTS_DIR = Path("reports")
 FIGHT_HELP = ("Fight-ID(s) '12' / '3,7,12' / '23-41', Bossname 'sszorak', nur Kills/Wipes 'sszorak:wipes', "
@@ -131,6 +132,20 @@ def cmd_raid(args) -> None:
         _write_md(args.md, raid_summary(rep["title"], reports, only, markdown=True))
 
 
+def cmd_eggs(args) -> None:
+    code, url_fight, _ = parse_report_ref(args.report)
+    fx = Fetcher(_client(args), log=_log)
+    rep = fx.report(code)
+    sel = args.fight or (None if url_fight else eggs.BOSS)
+    fights = select_fights([Fetcher.to_fight(f) for f in rep["fights"]], sel, url_fight)
+    results = list(egg_fights(fx, code, fights, _log))
+    if not results:
+        sys.exit("Keine Eierträger gefunden – die Mechanik gibt es nur bei Ula'tek.")
+    print(eggs_summary(rep["title"], results))
+    if args.md:
+        _write_md(args.md, eggs_summary(rep["title"], results, markdown=True))
+
+
 def cmd_ui(args) -> None:
     try:
         from .ui import run_ui
@@ -177,6 +192,13 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--ignore", help="Fähigkeiten, die nie als vermeidbar zählen (kommagetrennt, Teil des Namens reicht)")
     r.add_argument("--md", help="Ergebnis zusätzlich als Markdown speichern (reiner Dateiname -> reports/)")
     r.set_defaults(func=cmd_raid)
+
+    e = sub.add_parser("eggs", help="Ula'tek: wer mit Ei in einen anderen Träger läuft oder sich von einer Welle "
+                                    "treffen lässt")
+    e.add_argument("report", help="Report-URL oder 16-stelliger Code")
+    e.add_argument("-f", "--fight", help=FIGHT_HELP + " (Standard: alle Ula'tek-Pulls)")
+    e.add_argument("--md", help="Ergebnis zusätzlich als Markdown speichern (reiner Dateiname -> reports/)")
+    e.set_defaults(func=cmd_eggs)
 
     f = sub.add_parser("fights", help="Boss-Kämpfe eines Reports auflisten")
     f.add_argument("report")

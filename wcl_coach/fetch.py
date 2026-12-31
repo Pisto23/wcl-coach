@@ -194,6 +194,34 @@ query($code: String!, $fid: [Int]!, $host: HostilityType!, $st: Float!, $et: Flo
   }
 }"""
 
+# debuffs on the raid, only a few abilities ($flt: "ability.id in (...)") – cheap even for long pulls
+Q_DEBUFFS_OF = """
+query($code: String!, $fid: [Int]!, $st: Float!, $et: Float!, $flt: String!) {
+  reportData {
+    report(code: $code) {
+      events(dataType: Debuffs, fightIDs: $fid, hostilityType: Friendlies,
+             startTime: $st, endTime: $et, limit: 10000, filterExpression: $flt) {
+        data
+        nextPageTimestamp
+      }
+    }
+  }
+}"""
+
+# every event of the raid with positions (x/y) – meant for windows of a few seconds
+Q_POSITIONS = """
+query($code: String!, $fid: [Int]!, $st: Float!, $et: Float!) {
+  reportData {
+    report(code: $code) {
+      events(fightIDs: $fid, hostilityType: Friendlies, startTime: $st, endTime: $et,
+             limit: 10000, includeResources: true) {
+        data
+        nextPageTimestamp
+      }
+    }
+  }
+}"""
+
 Q_DEATHS = """
 query($code: String!, $fid: [Int]!) {
   reportData {
@@ -346,9 +374,11 @@ class Fetcher:
         return None, None
 
     # -- player level --------------------------------------------------------
-    def _paged_events(self, gql: str, variables: dict, fight: Fight, until: float | None = None) -> list[dict]:
+    def _paged_events(
+        self, gql: str, variables: dict, fight: Fight, until: float | None = None, start: float | None = None
+    ) -> list[dict]:
         out: list[dict] = []
-        st = fight.start
+        st = start or fight.start
         while st is not None:
             ev = self.c.query(gql, {**variables, "st": st, "et": until or fight.end})["reportData"]["report"]["events"]
             out.extend(ev.get("data") or [])
@@ -364,6 +394,19 @@ class Fetcher:
         """Events of every actor on one side ("Friendlies" / "Enemies"), no source filter."""
         return self._paged_events(
             Q_EVENTS_ALL, {"code": code, "fid": [fight.id], "dt": data_type, "host": hostility}, fight, until
+        )
+
+    def debuffs_of(self, code: str, fight: Fight, ability_ids: tuple[int, ...]) -> list[dict]:
+        """Debuff events on the raid for a few abilities only."""
+        flt = f"ability.id in ({', '.join(map(str, ability_ids))})"
+        return self._paged_events(Q_DEBUFFS_OF, {"code": code, "fid": [fight.id], "flt": flt}, fight)
+
+    def positions(self, code: str, fight: Fight, start: float, end: float) -> list[dict]:
+        """Every event of the raid between start and end (ms) with x/y of its source or target –
+        a few seconds cost a couple of API points, a whole pull a lot more."""
+        return self._paged_events(
+            Q_POSITIONS, {"code": code, "fid": [fight.id]}, fight,
+            until=min(end, fight.end), start=max(start, fight.start),
         )
 
     def player_fight(self, code: str, fight: Fight, player: Player) -> PlayerFight:
