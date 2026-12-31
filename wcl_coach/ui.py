@@ -17,7 +17,7 @@ from nicegui import run, ui
 
 from .analysis import HIGH, INFO, LOW, MEDIUM, SEVERITY_LABEL, Finding, Settings, fmt_t
 from .api import CONFIG_ENV, WCLClient, WCLError
-from .fetch import Fetcher, Fight, parse_report_ref
+from .fetch import Fetcher, Fight, PlayerFight, parse_report_ref
 from .pipeline import PlayerResult, load_breakdown, player_fights, raid_fights, recurring, select_fights
 from .raid import (
     AVOIDABLE,
@@ -35,7 +35,7 @@ from .raid import (
     summarize,
     top_causes,
 )
-from .render import SEVERITY_BG, STATS_BG
+from .render import SEVERITY_BG, STATS_BG, per_second
 
 T = TypeVar("T")
 
@@ -577,6 +577,31 @@ def page(make_client: Callable[[], WCLClient]) -> None:
             if f.tip:
                 ui.label(f"→ {f.tip}").classes("text-sm pl-6")
 
+    def copy_build(export: str) -> None:
+        ui.clipboard.write(export)
+        ui.notify("Import-String kopiert – im Spiel unter Talente → Importieren einfügen", type="positive")
+
+    def builds_block(me: PlayerFight, tops: list[PlayerFight]) -> None:
+        """Hero tree and talent calculator per player – the import string goes straight to the clipboard."""
+        players = [pf for pf in (me, *tops) if pf.build]
+        if not players:
+            return
+        metric = "HPS" if me.player.role == "healer" else "DPS"
+        ui.label("Builds").classes("font-bold mt-2")
+        with ui.grid(columns="auto auto auto auto auto").classes("items-center gap-x-4 gap-y-0 text-sm").mark("builds"):
+            for pf in players:
+                b = pf.build
+                ui.label(f"{pf.player.name} (du)" if pf is me else pf.player.name)
+                ui.label(f"{fmt_amount(per_second(pf))} {metric}")
+                ui.label(b.hero or "?")
+                if url := b.calc_url(WOWHEAD.get(s.lang, WOWHEAD["en"])):
+                    ui.link("Talentrechner", url, new_tab=True)
+                    ui.button(icon="content_copy", on_click=lambda e=b.export: copy_build(e)).props(
+                        "flat dense round size=sm").tooltip("Import-String fürs Spiel kopieren").mark("copy-build")
+                else:  # the log has talents the current trees don't know – an older patch
+                    ui.label("Talente aus einem anderen Patch").classes("muted")
+                    ui.label("")
+
     def raid_view() -> None:
         kills = sum(1 for r in s.reports if r.fight.kill)
         with ui.card().classes("w-full"):
@@ -732,8 +757,9 @@ def page(make_client: Callable[[], WCLClient]) -> None:
                 with ui.column().classes("gap-0"):
                     ui.label("Detail-Analyse gegen Top-Spieler").classes("text-lg font-bold")
                     ui.label(
-                        "Rotation, Cooldowns, Buff-Uptime, Gear und Stats im Vergleich mit den Top-5-Logs derselben "
-                        "Spec. Braucht beim ersten Mal pro Boss deutlich mehr API-Punkte als die Raid-Auswertung."
+                        "Rotation, Cooldowns, Buff-Uptime, Gear, Stats und Talente im Vergleich mit den Top-5-Logs "
+                        "derselben Spec, mit deren Builds zum Nachbauen. Braucht beim ersten Mal pro Boss deutlich "
+                        "mehr API-Punkte als die Raid-Auswertung."
                     ).classes("text-sm muted")
                 if results is None:
                     ui.space()
@@ -775,6 +801,7 @@ def page(make_client: Callable[[], WCLClient]) -> None:
                         ui.label("Kein Top-Vergleich möglich – nur absolute Checks.").classes("text-sm muted")
                     for f in items:
                         finding_block(f)
+                    builds_block(me, tops)
 
     @ui.refreshable
     def content() -> None:

@@ -1,7 +1,9 @@
 """Offline tests: analyzers on synthetic data + an end-to-end run with a fake API."""
 from __future__ import annotations
 
+import os
 import re
+import time
 from collections import Counter
 
 import pytest
@@ -9,6 +11,8 @@ import pytest
 from wcl_coach import analysis as A
 from wcl_coach import cli
 from wcl_coach import raid as R
+from wcl_coach import render
+from wcl_coach import talents as T
 from wcl_coach.api import WCLError
 from wcl_coach.fetch import Fetcher, Fight, Player, PlayerFight, RaidFight, parse_report_ref
 
@@ -74,6 +78,19 @@ def test_activity_ignores_time_after_death():
     death = [{"timestamp": START + 150_000, "killingBlow": {"name": "Big Hit"}}]
     me = make_pf(events=evenly(1.5, until_s=150), deaths=death)
     assert A.activity_stats(me, 2.5)["active_pct"] > 99
+
+
+def test_back_in_the_fight_after_a_death():
+    # Mythic+ or a battle res: died at 1:00, casting again from 1:20 – the rest of the fight still counts
+    death = [{"timestamp": START + 60_000, "killingBlow": {"name": "Big Hit"}}]
+    events = [e for e in evenly(1.5) if not START + 60_000 <= e["timestamp"] < START + 80_000]
+    events.append({"timestamp": START + 65_000, "type": "cast", "sourceID": 99})  # a pet's cast brings no one back
+    me = make_pf(events=events, deaths=death)
+    assert A.dead_spans(me) == [(START + 60_000, START + 80_000)]
+    assert A._alive_s(me) == 280
+    assert A.activity_stats(me, 2.5)["active_pct"] > 99  # the 20 s dead are no downtime
+    f = A.analyze_deaths(me, [], A.Settings())[0]
+    assert f.severity == A.MEDIUM and f.detail.startswith("Nach 0:20 wieder aktiv")
 
 
 # ------------------------------------------------------------------- casts
@@ -173,6 +190,34 @@ def test_no_combat_potion():
     assert not any("Kampftrank" in f.title for f in A.analyze_utility(me2, [], A.Settings()))
 
 
+def test_performance_names_group_place_and_key_level():
+    me = make_pf(amount=300_000)
+    me.group_place, me.key_level = (1, 3), 18
+    f = A.analyze_performance(me, [top("T1", amount=400_000)], A.Settings())[0]
+    assert f.title == ("Dein DPS: 300,000 · Platz 1 von 3 DDs im Pull · "
+                       "Median Top-1 (weltweit, +18): 400,000 (75% davon)")
+    assert "auf +18" in render.to_terminal(me, [top("T1")], [])
+
+
+class RankingsOnly:
+    def __init__(self):
+        self.vars = []
+
+    def query(self, gql, variables=None, cache=True):
+        self.vars.append(variables)
+        return {"worldData": {"encounter": {"characterRankings": {"rankings": []}}}}
+
+
+def test_mythic_plus_tops_from_the_same_key_level():
+    rankings = {"data": [{"fightID": 2, "difficulty": 10, "bracket": 17, "bracketData": 18, "roles": {}}]}
+    assert Fetcher.keystone(rankings) == (17, 18)
+    assert Fetcher.keystone({"data": [{"difficulty": 5, "bracket": 3, "bracketData": 630}]}) == (None, None)
+    client, me = RankingsOnly(), make_pf()
+    me.bracket = 17
+    Fetcher(client).top_players(me)
+    assert client.vars[0]["br"] == 17
+
+
 def test_run_all_sorted():
     me = make_pf(events=evenly(4), deaths=[{"timestamp": START + 30_000, "killingBlow": {"name": "X"}}])
     fs = A.run_all(me, [top(f"T{i}") for i in range(3)])
@@ -238,6 +283,152 @@ def test_gear_without_combatant_info():
     assert A.analyze_gear(make_pf(), [], A.Settings()) == []
 
 
+# ----------------------------------------------------------------- talents
+
+# Raidbots' shape for one spec: a free node, a 2-rank node, a choice, a tiered node (ranks per tier),
+# two hero trees with a free entry node each and the node that picks the hero tree
+TALENT_SPEC = {
+    "specId": 63, "className": "Mage", "specName": "Fire", "fullNodeOrder": list(range(10, 20)),
+    "classNodes": [
+        {"id": 10, "type": "single", "maxRanks": 1, "freeNode": True,
+         "entries": [{"id": 100, "name": "Blink", "spellId": 1953, "maxRanks": 1}]},
+        {"id": 11, "type": "single", "maxRanks": 2,
+         "entries": [{"id": 110, "name": "Ice Block", "spellId": 45438, "maxRanks": 2}]},
+        {"id": 12, "type": "choice", "maxRanks": 1,
+         "entries": [{"id": 120, "name": "Shimmer", "spellId": 212653, "maxRanks": 1},
+                     {"id": 121, "name": "Mass Barrier", "spellId": 414660, "maxRanks": 1}]},
+    ],
+    "specNodes": [
+        {"id": 13, "type": "single", "maxRanks": 1,
+         "entries": [{"id": 130, "name": "Pyroblast", "spellId": 11366, "maxRanks": 1}]},
+        {"id": 14, "type": "single", "maxRanks": 1,
+         "entries": [{"id": 140, "name": "Kindling", "spellId": 155148, "maxRanks": 1}]},
+        {"id": 15, "type": "tiered", "maxRanks": 4,
+         "entries": [{"id": 150, "name": "Fire Apex", "maxRanks": 1}, {"id": 151, "name": "Fire Apex", "maxRanks": 2},
+                     {"id": 152, "name": "Fire Apex", "maxRanks": 1}]},
+        {"id": 16, "type": "single", "entries": [{}]},  # placeholder nodes come without an entry ID
+    ],
+    "heroNodes": [
+        {"id": 17, "type": "single", "maxRanks": 1, "freeNode": True, "subTreeId": 1,
+         "entries": [{"id": 170, "name": "Sunfury Execution", "maxRanks": 1}]},
+        {"id": 18, "type": "single", "maxRanks": 1, "freeNode": True, "subTreeId": 2,
+         "entries": [{"id": 180, "name": "Frostfire Mastery", "maxRanks": 1}]},
+    ],
+    "subTreeNodes": [{"id": 19, "type": "subtree", "entries": [{"id": 190, "name": "Sunfury", "traitSubTreeId": 1},
+                                                              {"id": 191, "name": "Frostfire", "traitSubTreeId": 2}]}],
+}
+
+
+def talent_tree(*picks: tuple[int, int, int]) -> list[dict]:
+    return [{"id": e, "rank": r, "nodeID": n} for n, e, r in picks]
+
+
+ME_TALENTS = talent_tree((10, 100, 1), (11, 110, 2), (12, 121, 1), (13, 130, 1), (19, 190, 1), (17, 170, 1))
+TOP_TALENTS = talent_tree((10, 100, 1), (11, 110, 2), (12, 120, 1), (13, 130, 1), (14, 140, 1), (19, 190, 1),
+                          (17, 170, 1))
+
+
+def test_talent_build_names_hero_and_import_string():
+    data = T.TalentData([TALENT_SPEC])
+    ci = {"specID": 63, "talentTree": talent_tree(
+        (10, 100, 1), (11, 110, 1), (12, 121, 1), (13, 130, 1), (15, 150, 1), (15, 151, 2), (15, 152, 1),
+        (19, 191, 1), (18, 180, 1))}
+    b = data.build(ci)
+    assert b.hero == "Frostfire"
+    # free nodes and the hero tree pick aren't talents of their own; tiered ranks add up
+    assert [(t.name, t.rank, t.max_rank, t.tree) for t in b.talents] == [
+        ("Ice Block", 1, 2, "class"), ("Mass Barrier", 1, 1, "class"), ("Pyroblast", 1, 1, "spec"),
+        ("Fire Apex", 4, 4, "spec")]
+    assert b.talents[1].key == (12, 121) and b.talents[2].key == (13, 0)  # choices are told apart by entry
+    # same bits as the game: granted free nodes, partial rank, choice index, zero tree hash
+    assert b.export == "C8DAAAAAAAAAAAAAAAAAAAAAA0DsNGaD"
+    assert b.calc_url() == "https://www.wowhead.com/talent-calc/blizzard/C8DAAAAAAAAAAAAAAAAAAAAAA0DsNGaD"
+
+    # a talent the trees don't know (older patch): names still there, but no import string
+    old = data.build({"specID": 63, "talentTree": ci["talentTree"] + talent_tree((13, 999, 1), (77, 770, 1))})
+    assert old.export is None and old.calc_url() is None and len(old.talents) == 3
+    assert data.build({"specID": 63, "talentTree": []}) is None  # Classic logs
+    assert data.build({"specID": 1, "talentTree": ci["talentTree"]}) is None
+    assert data.build(None) is None
+
+
+def test_talent_data_cached_for_a_day(tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "CACHE_FILE", tmp_path / "talents.json")
+    calls = []
+
+    class Resp:
+        content = b'[{"specId": 63, "fullNodeOrder": [10]}]'
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return [{"specId": 63, "fullNodeOrder": [10]}]
+
+    def get(url, **kw):
+        calls.append(url)
+        if len(calls) > 1:
+            raise T.requests.ConnectionError("offline")
+        return Resp()
+
+    monkeypatch.setattr(T.requests, "get", get)
+    assert T._read(print)[0]["specId"] == 63 and len(calls) == 1
+    assert T._read(print)[0]["specId"] == 63 and len(calls) == 1  # fresh cache, no download
+    old = time.time() - T.MAX_AGE_S - 60
+    os.utime(T.CACHE_FILE, (old, old))
+    logs = []
+    assert T._read(logs.append)[0]["specId"] == 63 and len(calls) == 2  # stale and offline -> old data
+    assert "nehme die gespeicherten" in logs[-1]
+    T.CACHE_FILE.unlink()
+    assert T._read(logs.append) is None and "ohne Builds weiter" in logs[-1]
+
+
+def tal(node: int, name: str, tree: str = "spec") -> T.Talent:
+    return T.Talent((node, 0), name, 1000 + node, 1, 1, tree)
+
+
+def with_build(pf: PlayerFight, hero: str, *talents: T.Talent) -> PlayerFight:
+    pf.build = T.Build(hero, list(talents), "CEXPORT")
+    return pf
+
+
+def test_talents_against_top_players():
+    a, b, c, x = tal(1, "Alpha"), tal(2, "Beta"), tal(3, "Gamma"), tal(4, "Xeno")
+    me = with_build(make_pf(), "Sunfury", a, b, x, tal(9, "Sun Spark", "hero"))
+    tops = [with_build(top(f"T{i}"), "Frostfire", a, b, c, tal(8, "Frost Spark", "hero")) for i in range(4)]
+    tops.append(with_build(top("T4"), "Sunfury", a, c, tal(7, "Sun Flare", "hero")))
+    fs = A.analyze_talents(me, tops, A.Settings())
+    assert [(f.severity, f.title) for f in fs] == [
+        (A.INFO, "Heldentalente: Sunfury · Top: Frostfire 4×, Sunfury 1×"),
+        (A.MEDIUM, "Heldentalente Sunfury – 4/5 Top-Spieler spielen Frostfire"),
+        # Beta is 4/5, not missing; hero talents aren't compared with one Sunfury top player
+        (A.LOW, "Talente, die (fast) alle Top-Spieler nehmen, fehlen dir: 'Gamma' (5/5)"),
+    ]
+    assert fs[2].detail == "Dafür hast du: 'Xeno' (0/5)" and fs[2].spells == {"Gamma": 1003, "Xeno": 1004}
+
+    same = [with_build(top(f"T{i}"), "Sunfury", a, b, x, tal(9, "Sun Spark", "hero")) for i in range(3)]
+    assert [f.severity for f in A.analyze_talents(me, same, A.Settings())] == [A.INFO]
+    assert A.analyze_talents(me, same[:1], A.Settings()) == []  # too few top players with a build
+    assert A.analyze_talents(make_pf(), same, A.Settings()) == []  # no build of your own
+
+
+def test_builds_table_terminal_and_markdown():
+    me = with_build(make_pf(amount=1_500_000), "Sunfury")
+    tops = [with_build(top("Topdog"), "Frostfire"), top("Nobuild")]
+    out = render.to_terminal(me, tops, [])
+    assert "Builds" in out and "Me (du)" in out and "https://www.wowhead.com/talent-calc/blizzard/CEXPORT" in out
+    assert "Nobuild" in out and "1,500,000" in out
+    md = render.to_markdown(me, tops, [])
+    assert "| Spieler | DPS | Heldentalente | Talentrechner | Import-String | Log |" in md
+    assert "| Topdog | 1,000,000 | Frostfire | [öffnen](https://www.wowhead.com/talent-calc/blizzard/CEXPORT) | " \
+           "`CEXPORT` | `AbCdEf1234567890` #7 |" in md
+    assert "| Nobuild | 1,000,000 | – | – | – |" in md
+    wide = render.to_terminal(me, [with_build(top("肉情腥羊术"), "Frostfire")], [])
+    assert "  肉情腥羊术  1,000,000  Frostfire" in wide and "  Me (du)     1,500,000  Sunfury" in wide  # 2 columns each
+    plain = render.to_terminal(make_pf(), [top("Topdog")], [])
+    assert "Builds" not in plain and "Heldentalente" not in render.to_markdown(make_pf(), [top("Topdog")], [])
+
+
 # ------------------------------------------------------ end-to-end (fake API)
 
 
@@ -272,6 +463,7 @@ class FakeClient:
             if v["dt"] == "CombatantInfo":
                 ci = make_ci(crit=900 if sid == 1 else 500, mastery=300 if sid == 1 else 700,
                              enchant=sid != 1)
+                ci.update(specID=63, talentTree=ME_TALENTS if sid == 1 else TOP_TALENTS)
                 return {"reportData": {"report": {"events": {"data": [ci], "nextPageTimestamp": None}}}}
             if v["dt"] == "Interrupts":
                 return {"reportData": {"report": {"events": {"data": [], "nextPageTimestamp": None}}}}
@@ -304,6 +496,7 @@ class FakeClient:
 
 def test_end_to_end(monkeypatch, capsys, tmp_path):
     monkeypatch.setattr(cli, "_client", lambda args: FakeClient())
+    monkeypatch.setattr(T, "load", lambda log=None: T.TalentData([TALENT_SPEC]))
     out_md = tmp_path / "r.md"
     cli.main(["analyze", "https://www.warcraftlogs.com/reports/AbCdEf1234567890?fight=7",
               "-p", "player1", "--md", str(out_md)])
@@ -317,6 +510,11 @@ def test_end_to_end(monkeypatch, capsys, tmp_path):
     md = out_md.read_text()
     assert md.startswith("# player1") and "Topdog" in md
     assert "Enchant fehlt" in out and "Stat-Verteilung" in out
+    # talents: Mass Barrier instead of the Shimmer both top players take, and no Kindling
+    assert "Heldentalente: Sunfury · Top: Sunfury 2×" in out
+    assert "fehlen dir: 'Shimmer' (2/2), 'Kindling' (2/2)" in out and "Dafür hast du: 'Mass Barrier' (0/2)" in out
+    assert out.count("talent-calc/blizzard/C8DA") == 3  # you and both top players
+    assert "| Import-String |" in md and "`C8DA" in md
 
 
 def test_resolve_player_error_lists_names():
@@ -562,6 +760,8 @@ class FakeRaidClient:
         if "fights(killType" in gql:
             return {"reportData": {"report": {"code": v["code"], "title": "Raid", "zone": {"name": "Z"},
                                               "fights": [fight], "masterData": {"actors": []}}}}
+        if "petOwner" in gql:
+            return {"reportData": {"report": {"masterData": {"actors": [{"id": 20, "petOwner": 2}]}}}}
         if "abilities" in gql:
             return {"reportData": {"report": {"masterData": {"abilities": [
                 {"gameID": 500, "name": "Void Bolt"}, {"gameID": 1766, "name": "Kick"},
@@ -622,7 +822,8 @@ class FakeRaidClient:
         if "hostilityType" in gql:
             data = []
             if v["dt"] == "Interrupts":
-                data = [{"type": "interrupt", "sourceID": 2, "abilityGameID": 1766, "extraAbilityGameID": 500}] * 2
+                data = [{"type": "interrupt", "sourceID": sid, "abilityGameID": 1766, "extraAbilityGameID": 500}
+                        for sid in (2, 20)]  # 20 is player1's pet
             elif v["dt"] == "Debuffs":  # player2 gets marked twice, everyone is exhausted after the lust
                 data = [{"type": "applydebuff", "sourceID": 90, "targetID": 3, "abilityGameID": 600,
                          "timestamp": START + t * 1000} for t in (10, 40)]
@@ -650,7 +851,7 @@ def test_raid_end_to_end(monkeypatch, capsys, tmp_path):
     assert "Kein Flask (3/4 im Raid hatten einen)" in out
     assert "Tode vor dem Wipe: player2 1:00 'Fire Puddle' (erster)" in out
     assert "Wipe ab 4:50: 2 Tote – 'Enrage' 2× · zuerst tank1" in out
-    assert "Kicks: player1 2" in out and "'Void Bolt' 1× (2× gekickt)" in out
+    assert "Kicks: player1 2" in out and "'Void Bolt' 1× (2× gekickt)" in out  # one of them by the pet
     assert "Ohne Fails: healer1, player1, tank1" in out
     # tables stop when the wipe started, so survivors aren't blamed for the collapse
     assert all(tv["et"] == START + 290_000 for tv in client.table_vars) and len(client.table_vars) == 1
@@ -659,6 +860,16 @@ def test_raid_end_to_end(monkeypatch, capsys, tmp_path):
     md = out_md.read_text()
     assert md.startswith("# Raid-Auswertung: Raid") and "| player2 | 1 | 1 | 1 | 1 | Flask 1× | – |" in md
     assert 'background:#f8a5a5' in md  # colored severity badges
+
+
+def test_group_place_among_the_same_role():
+    fx = Fetcher(FakeRaidClient())
+    code = "AbCdEf1234567890"
+    fight = Fetcher.to_fight(fx.report(code)["fights"][0])
+    players = Fetcher.players(fx.player_details(code, fight.id)[0])
+    by_name = {p.name: p for p in players}
+    assert fx.group_place(code, fight, players, by_name["player2"]) == (2, 2)  # player1 did 30M, player2 6M
+    assert fx.group_place(code, fight, players, by_name["healer1"]) is None  # the only healer
 
 
 def test_raid_player_filter(monkeypatch, capsys):

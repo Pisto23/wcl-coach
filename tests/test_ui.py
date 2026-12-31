@@ -8,9 +8,11 @@ import pytest
 
 pytest.importorskip("nicegui")
 
+from nicegui import ui  # noqa: E402
 from nicegui.testing import user_simulation  # noqa: E402
 
-from test_coach import FakeRaidClient  # noqa: E402
+from test_coach import TALENT_SPEC, FakeClient, FakeRaidClient  # noqa: E402
+from wcl_coach import talents as T  # noqa: E402
 from wcl_coach import ui as U  # noqa: E402
 from wcl_coach.fetch import Fight  # noqa: E402
 from wcl_coach.pipeline import select_fights  # noqa: E402
@@ -195,6 +197,44 @@ def test_ui_url_fight_parameter_sets_the_selects(monkeypatch):
             assert user.find(marker="boss").elements.pop().value == "boss"
             assert user.find(marker="result").elements.pop().value == "wipes"
             assert user.find(marker="pull").elements.pop().value == "all"
+
+    asyncio.run(scenario())
+
+
+class FakeDetailClient(FakeRaidClient):
+    """The raid client, plus the per-player queries and rankings the detail analysis sends."""
+
+    def __init__(self):
+        super().__init__()
+        self.single = FakeClient()
+
+    def query(self, gql, variables=None, cache=True):
+        if any(q in gql for q in ("worldData", "casts:", "fights(fightIDs")) or (
+                "events(" in gql and "hostilityType" not in gql):
+            return self.single.query(gql, variables, cache)
+        return super().query(gql, variables, cache)
+
+
+def test_ui_details_show_builds(monkeypatch):
+    monkeypatch.setenv("WCL_CLIENT_ID", "x")
+    monkeypatch.setenv("WCL_CLIENT_SECRET", "y")
+    monkeypatch.setattr(T, "load", lambda log=None: T.TalentData([TALENT_SPEC]))
+
+    async def scenario() -> None:
+        async with user_simulation(lambda: U.page(FakeDetailClient)) as user:
+            await user.open("/?report=AbCdEf1234567890&char=player1")
+            await user.should_see("Detail-Analyse gegen Top-Spieler")
+            user.find(marker="details").click()
+            await user.should_see("Builds")
+            await user.should_see("Platz 1 von 2 DDs im Pull")
+            await user.should_see("player1 (du)")
+            await user.should_see("Topcat")
+            links = [x for x in user.find(kind=ui.link).elements if x.text == "Talentrechner"]
+            assert len(links) == 3
+            assert links[0].props["href"].startswith("https://de.wowhead.com/talent-calc/blizzard/C8DA")
+            assert len(user.find(marker="copy-build").elements) == 3
+            user.find(marker="copy-build").click()
+            await user.should_see("Import-String kopiert")
 
     asyncio.run(scenario())
 

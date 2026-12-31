@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from typing import Callable, Iterator
 
-from . import eggs
+from . import eggs, talents
 from .analysis import INFO, Finding, Settings, run_all
 from .api import WCLError
 from .fetch import Fetcher, Fight, PlayerFight
@@ -73,6 +73,8 @@ def player_fights(
     log: Log,
 ) -> Iterator[PlayerResult]:
     """One player vs. top parses, fight by fight. Fights the player wasn't in are skipped."""
+    # talent trees are retail-only; builds are only compared when there are top players
+    tree = talents.load(log) if top > 0 and getattr(fx.c, "site", "retail") == "retail" else None
     for fight in fights:
         log(f"→ {fight.name} (#{fight.id})")
         details, r_dps, r_hps = fx.player_details(code, fight.id)
@@ -83,13 +85,18 @@ def player_fights(
             continue
         me = fx.player_fight(code, fight, player)
         me.rank_percent, me.amount_per_s = fx.rank_for(r_hps if player.role == "healer" else r_dps, player)
+        me.bracket, me.key_level = fx.keystone(r_dps)
+        me.group_place = fx.group_place(code, fight, Fetcher.players(details), player)
         tops = fx.top_players(me, n=top) if top > 0 else []
+        if tree:
+            for pf in (me, *tops):
+                pf.build = tree.build(pf.combatant_info)
         yield me, tops, run_all(me, tops, settings)
 
 
 def raid_fights(fx: Fetcher, code: str, fights: list[Fight], settings: RaidSettings, log: Log) -> Iterator[FightReport]:
     """Every player of every fight, measured against the rest of the raid."""
-    names = fx.ability_names(code)
+    names, owners = fx.ability_names(code), fx.pet_owners(code)
     for fight in fights:
         log(f"→ {fight.name} (#{fight.id})")
         details, _, _ = fx.player_details(code, fight.id)
@@ -99,7 +106,7 @@ def raid_fights(fx: Fetcher, code: str, fights: list[Fight], settings: RaidSetti
             continue
         deaths = fx.deaths(code, fight)
         until = lost_at(fight, players, deaths, settings)
-        rf = fx.raid_fight(code, fight, players, deaths, until=until, ability_names=names)
+        rf = fx.raid_fight(code, fight, players, deaths, until=until, ability_names=names, pet_owners=owners)
         yield analyze_fight(rf, settings)
 
 

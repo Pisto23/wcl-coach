@@ -8,6 +8,8 @@ effects (forced downtime, intermissions, unavoidable raid damage).
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass, field
 from statistics import median
 from typing import Callable, Iterable
@@ -26,6 +28,9 @@ class Settings:
     taken_over_ratio: float = 1.5
     taken_min_share: float = 0.03
     buff_uptime_gap_pp: float = 15.0
+    hero_majority: float = 0.6  # top players on another hero tree from this share on -> flagged
+    talent_common_share: float = 0.8  # talent this share of top players takes -> flagged if you don't
+    talent_rare_share: float = 0.2  # your talent at most this share of them takes -> unusual
 
 
 @dataclass
@@ -53,20 +58,42 @@ def _per_minute(count: float, duration_s: float) -> float:
     return count / (duration_s / 60.0)
 
 
-def _death_time(pf: PlayerFight) -> float | None:
-    """Seconds into the fight of the first death, if any."""
-    ts = [d.get("timestamp") for d in pf.deaths if d.get("timestamp") is not None]
-    if not ts:
-        return None
-    return (min(ts) - pf.fight.start) / 1000.0
+def _own_casts(pf: PlayerFight) -> list[float]:
+    return sorted(
+        e["timestamp"] for e in pf.cast_events if "timestamp" in e and e.get("sourceID", pf.player.id) == pf.player.id
+    )
+
+
+def dead_spans(pf: PlayerFight) -> list[tuple[float, float]]:
+    """(died, back) in ms per death. Back is the player's next own cast – after a battle res, a Soulstone
+    or, in Mythic+, a release and run back –, else the end of the fight."""
+    casts = _own_casts(pf)
+    f = pf.fight
+    spans: list[tuple[float, float]] = []
+    for ts in sorted(d["timestamp"] for d in pf.deaths if d.get("timestamp") is not None):
+        ts = min(max(ts, f.start), f.end)
+        if spans and ts < spans[-1][1]:
+            continue  # still dead
+        i = bisect_right(casts, ts)
+        spans.append((ts, casts[i] if i < len(casts) else f.end))
+    return spans
+
+
+def _alive_spans(pf: PlayerFight) -> list[tuple[float, float]]:
+    out, t = [], pf.fight.start
+    for died, back in dead_spans(pf):
+        out.append((t, died))
+        t = back
+    return out + [(t, pf.fight.end)] if t < pf.fight.end else out
 
 
 def _alive_s(pf: PlayerFight) -> float:
-    dt = _death_time(pf)
-    return max(1.0, dt if dt is not None else pf.duration_s)
+    return max(1.0, pf.duration_s - sum(back - died for died, back in dead_spans(pf)) / 1000.0)
 
 
 # ============================================================ 1. performance
+
+ROLE_PLURAL = {"dps": "DDs", "healer": "Heilern", "tank": "Tanks"}
 
 
 def analyze_performance(me: PlayerFight, tops: list[PlayerFight], s: Settings) -> list[Finding]:
@@ -75,12 +102,16 @@ def analyze_performance(me: PlayerFight, tops: list[PlayerFight], s: Settings) -
     total = me.healing_done_total if me.player.role == "healer" else me.damage_done_total
     mine = me.amount_per_s if me.amount_per_s else total / me.duration_s
     lines = [f"Dein {metric}: {mine:,.0f}"]
+    if me.group_place:
+        place, n = me.group_place
+        lines.append(f"Platz {place} von {n} {ROLE_PLURAL.get(me.player.role or '', 'Spielern')} im Pull")
     if me.rank_percent is not None:
         lines.append(f"Parse: {me.rank_percent:.0f}%")
     top_amounts = [t.amount_per_s for t in tops if t.amount_per_s]
     if top_amounts:
         tm = median(top_amounts)
-        lines.append(f"Median Top-{len(top_amounts)}: {tm:,.0f} ({mine / tm * 100:.0f}% davon)")
+        scope = f"weltweit, +{me.key_level}" if me.key_level else "weltweit"
+        lines.append(f"Median Top-{len(top_amounts)} ({scope}): {tm:,.0f} ({mine / tm * 100:.0f}% davon)")
     out.append(Finding(INFO, "Performance", " · ".join(lines)))
     return out
 
@@ -118,16 +149,24 @@ def analyze_deaths(me: PlayerFight, tops: list[PlayerFight], s: Settings) -> lis
     name_by_guid = {c.get("guid"): c.get("name", "") for c in me.casts}
     heal_guids = {g for g, n in name_by_guid.items() if HEAL_CONSUMABLE_RE.search(n or "")}
 
+    backs = dict(dead_spans(me))
     for d in sorted(me.deaths, key=lambda x: x.get("timestamp", 0)):
-        t = (d.get("timestamp", me.fight.start) - me.fight.start) / 1000.0
+        died = min(max(d.get("timestamp", me.fight.start), me.fight.start), me.fight.end)
+        if died not in backs:
+            continue  # another entry while still dead
+        t = (died - me.fight.start) / 1000.0
         pct = t / me.duration_s * 100
         kb, kb_id = killing_blow(d)
         used_heal = any(
             e.get("abilityGameID") in heal_guids and e.get("timestamp", 0) <= d.get("timestamp", 0)
             for e in me.cast_events
         )
-        sev = HIGH if pct < 90 else MEDIUM
-        lost = me.duration_s - t
+        lost = (backs[died] - died) / 1000.0
+        sev = HIGH if lost >= 0.1 * me.duration_s else MEDIUM
+        if backs[died] < me.fight.end:  # back in the fight – in Mythic+ almost always
+            detail = f"Nach {fmt_t(lost)} wieder aktiv (nächster eigener Cast)."
+        else:
+            detail = f"{fmt_t(lost)} Kampfzeit verloren – das kostet meist mehr als jeder Rotationsfehler."
         tip_parts = [
             "Öffne den Death Recap auf WCL: Welche Hits kamen in den letzten 5s?",
             "War ein Defensive verfügbar, der nicht genutzt wurde?",
@@ -139,7 +178,7 @@ def analyze_deaths(me: PlayerFight, tops: list[PlayerFight], s: Settings) -> lis
                 sev,
                 "Tod",
                 f"Gestorben bei {fmt_t(t)} ({pct:.0f}% des Kampfes) durch '{kb}'",
-                detail=f"{fmt_t(lost)} Kampfzeit verloren – das kostet meist mehr als jeder Rotationsfehler.",
+                detail=detail,
                 tip=" ".join(tip_parts),
                 impact=lost,
                 spells=_spell(kb, kb_id),
@@ -152,22 +191,21 @@ def analyze_deaths(me: PlayerFight, tops: list[PlayerFight], s: Settings) -> lis
 
 
 def activity_stats(pf: PlayerFight, gap_threshold_s: float) -> dict:
-    """ABC ("always be casting") approximation from cast events."""
+    """ABC ("always be casting") approximation from cast events. Time spent dead doesn't count."""
     alive = _alive_s(pf)
-    end_ms = pf.fight.start + alive * 1000
-    ts = sorted(
-        e["timestamp"] for e in pf.cast_events if pf.fight.start <= e.get("timestamp", -1) <= end_ms
-    )
+    spans = _alive_spans(pf)
+    ts = [t for t in _own_casts(pf) if any(a <= t <= b for a, b in spans)]
     if not ts:
         return {"active_pct": 0.0, "first_cast_s": None, "gaps": [], "downtime_s": alive}
-    points = [pf.fight.start] + ts + [end_ms]
     gaps = []
     downtime = 0.0
-    for a, b in zip(points, points[1:]):
-        g = (b - a) / 1000.0
-        if g > gap_threshold_s:
-            downtime += g - gap_threshold_s
-            gaps.append(((a - pf.fight.start) / 1000.0, g))
+    for a, b in spans:
+        points = [a] + [t for t in ts if a <= t <= b] + [b]
+        for x, y in zip(points, points[1:]):
+            g = (y - x) / 1000.0
+            if g > gap_threshold_s:
+                downtime += g - gap_threshold_s
+                gaps.append(((x - pf.fight.start) / 1000.0, g))
     gaps.sort(key=lambda x: -x[1])
     return {
         "active_pct": max(0.0, 100.0 * (1 - downtime / alive)),
@@ -697,6 +735,71 @@ def analyze_gear(me: PlayerFight, tops: list[PlayerFight], s: Settings) -> list[
     return out
 
 
+# ============================================================== 9. talents
+
+
+def analyze_talents(me: PlayerFight, tops: list[PlayerFight], s: Settings) -> list[Finding]:
+    """Hero tree and talents vs. the top players on the same boss – there the picks are boss-specific
+    (single target, AoE, movement), not a general build guide."""
+    out: list[Finding] = []
+    builds = [t.build for t in tops if t.build]
+    if not me.build or len(builds) < s.min_top:
+        return out
+    n = len(builds)
+
+    heroes = Counter(b.hero for b in builds if b.hero)
+    if heroes:
+        out.append(Finding(INFO, "Talente", f"Heldentalente: {me.build.hero or '?'} · Top: "
+                           + ", ".join(f"{h} {k}×" for h, k in heroes.most_common())))
+        top_hero, k = heroes.most_common(1)[0]
+        if me.build.hero and top_hero != me.build.hero and k / n >= s.hero_majority:
+            out.append(Finding(
+                MEDIUM,
+                "Talente",
+                f"Heldentalente {me.build.hero} – {k}/{n} Top-Spieler spielen {top_hero}",
+                detail="Auf diesem Boss liegt der andere Heldentalent-Baum bei den Top-Logs vorne.",
+                tip="Build eines Top-Spielers im Talentrechner ansehen (Builds unten) und beide Varianten simmen.",
+                impact=10 * k / n,
+            ))
+
+    # class and spec talents against every top player, hero talents only within the same hero tree
+    mine = {t.key: t for t in me.build.talents}
+    missing: list[tuple] = []  # (talent, top players with it, top players compared)
+    unusual: list[tuple] = []
+    same_hero = [b for b in builds if b.hero == me.build.hero]
+    for pool, trees in ((builds, {"class", "spec"}), (same_hero, {"hero"})):
+        if len(pool) < s.min_top:
+            continue
+        counts = Counter(t.key for b in pool for t in b.talents if t.tree in trees)
+        known = {t.key: t for b in pool for t in b.talents}
+        missing += [(known[key], c, len(pool)) for key, c in counts.items()
+                    if key not in mine and c / len(pool) >= s.talent_common_share]
+        unusual += [(t, counts[t.key], len(pool)) for t in mine.values()
+                    if t.tree in trees and counts[t.key] / len(pool) <= s.talent_rare_share]
+    if not (missing or unusual):
+        return out
+
+    def names(items: list[tuple]) -> str:
+        return ", ".join(f"'{t.name}' ({c}/{k})" for t, c, k in sorted(items, key=lambda x: -x[1] / x[2]))
+
+    spells = {t.name: t.spell_id for t, _, _ in missing + unusual if t.spell_id}
+    tip = "Talentwahl ist bossabhängig – Builds der Top-Spieler unten im Talentrechner vergleichen."
+    if missing:
+        out.append(Finding(
+            MEDIUM if len(missing) >= 3 else LOW,
+            "Talente",
+            f"Talente, die (fast) alle Top-Spieler nehmen, fehlen dir: {names(missing)}",
+            detail=f"Dafür hast du: {names(unusual)}" if unusual else "",
+            tip=tip,
+            impact=len(missing),
+            spells=spells,
+        ))
+    else:
+        out.append(Finding(LOW, "Talente", f"Talente, die kaum ein Top-Spieler nimmt: {names(unusual)}",
+                           tip=tip, impact=len(unusual) / 2, spells=spells))
+    return out
+
+
 # =============================================================== registry
 
 Analyzer = Callable[[PlayerFight, list[PlayerFight], Settings], list[Finding]]
@@ -710,6 +813,7 @@ ANALYZERS: list[Analyzer] = [
     analyze_buffs,
     analyze_utility,
     analyze_gear,
+    analyze_talents,
 ]
 
 # Spec-specific rules: key is (class, spec) as WCL names them, e.g. ("Mage", "Fire").
