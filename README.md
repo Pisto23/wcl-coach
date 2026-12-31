@@ -205,6 +205,15 @@ pip install -e ".[dev,ui]" && pytest
 ```
 The suite runs fully offline: analyzers on synthetic data plus an end-to-end run against a fake API (including event pagination). The UI tests use NiceGUI's simulated user (no browser) and are skipped without `.[ui]`.
 
+## Releases
+
+A release is a PR that raises `__version__` in `wcl_coach/__init__.py`, the only place the version is set (`pyproject.toml` reads it from there). Pre-releases like `1.2.0rc1` work too.
+
+- **In the PR** the *Version* check tells which release the merge makes. It fails if the version is not higher than the latest release or is written in an unusual way (`1.2.0`, not `v1.2.0` or `1.2.0-rc1`). A PR that leaves the version alone makes no release.
+- **After the merge**, once lint, tests and the build passed on `master`, CI tags the merge commit (`v1.2.0`) and creates a GitHub release with the wheel and sdist that were tested. Its notes list the PRs since the previous release.
+
+If the release job fails, re-run it from the Actions tab; the logic is in `.github/scripts/release_version.py`.
+
 ## Layout
 
 ```
