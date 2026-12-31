@@ -53,6 +53,9 @@ wcl-coach analyze AbCdEf1234567890 -p <charname> -f kills --md raid-2026-10-17.m
 # Whole raid: who died to what, who stood in bad, who forgot flask/food
 wcl-coach raid AbCdEf1234567890 --md raid-2026-10-17.md
 
+# Ula'tek: who walked into another egg carrier, who let a wave hit their egg
+wcl-coach eggs AbCdEf1234567890 --md ulatek.md
+
 # List boss pulls / check API budget
 wcl-coach fights AbCdEf1234567890
 wcl-coach quota
@@ -118,6 +121,25 @@ How the heuristics decide:
 - **Limits:** mechanics that target a few random players, soaks and melee-only mechanics look like "most players took nothing". The output shows `x/y Spieler getroffen` so you can judge – known false positives go into `--ignore`.
 
 **API cost:** roughly 75 points per pull with 20+ players (out of 3600 per hour), so a full evening of 25 pulls uses about half the hourly budget. Cached pulls are free on re-runs.
+
+## Ula'tek eggs
+
+```bash
+wcl-coach eggs <report>                     # every Ula'tek pull of the report
+wcl-coach eggs <report> -f "ula'tek:wipes" --md ulatek.md
+```
+
+Egg carriers on Ula'tek (The Venomous Abyss) must not come close to each other or get hit by *Caustic Waves* – either hatches the egg early. The command finds both and tells who walked into whom:
+
+| Fail | How |
+|---|---|
+| Collision | *Noxious Shell* drops and *Noxious Splash* lands on the carrier in the same moment (within 100 ms). Usually both eggs pop; if only one does, the other carrier is the one that came closest |
+| Wave | *Noxious Shell* drops in the same moment *Caustic Waves* hits the carrier. A wave right after a shell broke as planned is no fail |
+| Who walked in | From the positions WCL keeps with most events: whoever closed the distance while both carried an egg (at most the last 3 s), with their share of the approach. Movement abilities used shortly before (Demonic Circle, Divine Steed, Shimmer, Burning Rush, …) are listed |
+
+The report has a table per player (eggs carried, collisions caused, run into, wave hits), every collision with who → whom, and the fails of every pull. Eggs lost because the carrier died are not counted. Without position data a collision is listed as unclear.
+
+**API cost:** about 3 points per pull – one filtered debuff query, plus a few seconds of events around each collision.
 
 ## UI
 

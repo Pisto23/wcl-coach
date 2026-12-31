@@ -5,6 +5,7 @@ import os
 import sys
 from collections import Counter
 
+from . import eggs as E
 from .analysis import HIGH, INFO, LOW, MEDIUM, SEVERITY_LABEL, Finding, fmt_t
 from .fetch import Fight, PlayerFight
 from .raid import AVOIDABLE, DEATH, PREP, FightReport, summarize, top_causes
@@ -204,4 +205,79 @@ def raid_summary(title: str, reports: list[FightReport], only: set[str] | None =
         through = [x for x in rep.kicks_through if x[1]]
         if through:
             lines.append(f"{li}Durchgekommen: " + ", ".join(f"'{a}' {t}× ({k}× gekickt)" for a, t, k in through))
+    return "\n".join(lines) + "\n"
+
+
+def _rel(fight: Fight, t_ms: float) -> str:
+    return fmt_t((t_ms - fight.start) / 1000)
+
+
+def eggs_summary(title: str, fights: list[E.EggFight], markdown: bool = False) -> str:
+    """Ula'tek: who walked into another egg carrier, who let a wave hit their egg – per player and pull."""
+    c = not markdown and _use_color()
+    b, r = (_BOLD, _RESET) if c else ("", "")
+
+    def head(level: int, text: str) -> str:
+        return f"{'#' * level} {text}" if markdown else b + text + r
+
+    players = E.summarize(fights)
+    n_col = sum(len(f.collisions) for f in fights)
+    n_wave = sum(len(f.waves) for f in fights)
+    eggs_lost = sum(len(c.popped) for f in fights for c in f.collisions) + n_wave
+    sub = (f"{len(fights)} {'Pull' if len(fights) == 1 else 'Pulls'} · {eggs_lost} Eier zu früh geschlüpft: "
+           f"{n_col} {'Kollision' if n_col == 1 else 'Kollisionen'}, {n_wave} {'Welle' if n_wave == 1 else 'Wellen'}")
+    lines = [head(1, f"Ula'tek – Eierträger: {title}"), "", f"_{sub}_" if markdown else sub, ""]
+
+    lines += [head(2, "Pro Spieler"), ""]
+    unclear = any(p.unclear for p in players)
+    rows = [
+        (p.name, str(p.carried), _n(p.caused), _n(p.bumped), *((_n(p.unclear),) if unclear else ()), _n(p.waves),
+         _n(p.fails))
+        for p in players
+    ]
+    lines += _table(("Spieler", "Eier", "Kollision verursacht", "angerempelt worden",
+                     *(("Kollision ungeklärt",) if unclear else ()), "Welle mit Ei", "Fehler"), rows, markdown)
+
+    cols = [(f.fight, col) for f in fights for col in f.collisions]
+    if cols:
+        lines += ["", head(2, "Kollisionen"), ""]
+        rows = []
+        for fight, col in cols:
+            if col.runner:
+                who = f"{col.runner} → {col.other}"
+                share = f"{col.share:.0%}"
+                dist = f"{col.distance:.0f}y in {col.window_s:.1f}s" if col.distance is not None else "–"
+            else:
+                who = " + ".join(col.popped) + (f" + {col.other}" if col.other and col.other not in col.popped else "")
+                share, dist = "?", "–"
+            notes = [f"{name} {s:.1f}s vorher" for name, s in col.mobility]
+            if col.fresh:
+                notes.append(f"{col.fresh[0]} hatte das Ei erst {col.fresh[1]:.1f}s")
+            rows.append((f"#{fight.id}", _rel(fight, col.t), who, share, dist, " · ".join(notes) or "–"))
+        lines += _table(("Pull", "Zeit", "Wer → in wen", "Anteil", "Abstand vorher", "Davor"), rows, markdown)
+
+    lines += ["", head(2, "Pro Pull"), ""]
+    rows, clean = [], []
+    for f in fights:
+        fails = [(col.t, f"Kollision {col.runner} → {col.other}" if col.runner else
+                  "Kollision " + " + ".join(col.popped)) for col in f.collisions]
+        fails += [(w.t, f"Welle {w.player}") for w in f.waves]
+        if not fails:
+            clean.append(f"#{f.fight.id}")
+            continue
+        rows.append((f"#{f.fight.id}", _fight_result(f.fight), fmt_t(f.fight.duration_s),
+                     " · ".join(f"{_rel(f.fight, t)} {text}" for t, text in sorted(fails))))
+    if rows:
+        lines += _table(("Pull", "Ergebnis", "Dauer", "Ei-Fehler"), rows, markdown)
+    if clean:
+        lines += ["", f"Ohne Ei-Fehler: {', '.join(clean)}"]
+
+    legend = [
+        "Kollision: Noxious Splash im selben Moment, in dem das Ei verloren geht. "
+        "Welle: Caustic Waves im selben Moment.",
+        "Wer → in wen: wer die Distanz geschlossen hat, solange beide ein Ei trugen (max. 3s, aus den "
+        "Positionen im Log). Anteil: sein Teil der Annäherung. Davor: Movement-Fähigkeiten kurz vorher.",
+        "Eier, die beim Tod des Trägers verloren gehen, zählen nicht.",
+    ]
+    lines += [""] + [f"_{x}_" if markdown else x for x in legend]
     return "\n".join(lines) + "\n"
