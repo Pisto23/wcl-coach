@@ -8,13 +8,14 @@ The key idea: almost every check compares you against the **top parses of your o
 
 | Area | How |
 |---|---|
-| Performance | Your DPS/HPS, parse %, ratio to top-N median |
-| Deaths | Time, killing blow, combat time lost, whether a Healthstone/healing potion was used before dying |
-| Activity (ABC) | Gaps between casts above `--gap` seconds → active %, longest gaps with timestamps, opener delay; time after death is excluded |
+| Performance | Your DPS/HPS, place among your role in the pull, parse %, ratio to top-N median |
+| Deaths | Time, killing blow, combat time lost (until your next cast after a battle res or, in Mythic+, a release), whether a Healthstone/healing potion was used before dying |
+| Activity (ABC) | Gaps between casts above `--gap` seconds → active %, longest gaps with timestamps, opener delay; time spent dead is excluded |
 | Rotation / cooldowns | Casts per minute per ability vs. top median: abilities you never press, cooldowns you could have used more often, fillers you overuse |
 | Avoidable damage | Damage taken per ability vs. top players – abilities they take ~0 from are flagged as very likely avoidable |
 | Buffs / prep | Persistent self-applied buffs (flask, food, rune, …) missing, procs/self-buffs with clearly lower uptime. Buffs that only come from other players (raid buffs, healer HoTs) are not counted against you; a missing raid buff is only noted as low priority |
 | Gear & secondary stats | Snapshot at pull (`combatantinfo`): secondary distribution (Crit/Haste/Mastery/Vers) vs. top median, missing enchants per slot, weapon oil, gem count, trinkets popular among top players (Wowhead link), avg item level |
+| Talents | Hero tree and talents vs. the top players on the same boss: talents (almost) all of them take that you don't, picks hardly any of them make, and the hero tree when most of them play the other one. Every player's build as a Wowhead talent calculator link and in-game import string |
 | Consumables / utility | No combat potion detected, interrupts |
 | Recurring patterns | With `--fight kills` or `all`: issues that repeat across pulls (your actual habits) |
 
@@ -89,7 +90,7 @@ Parts can be mixed with commas, e.g. `-f 5,29,40-41` or `-f "kith:kills,sszorak:
 
 ### Markdown reports
 
-`--md <file>` writes the full result (incl. the recurring-patterns summary for multiple fights) as Markdown. A bare file name goes to `reports/` in the current directory (created if needed, git-ignored); a path with a directory, e.g. `--md ~/Desktop/raid.md`, is used as given.
+`--md <file>` writes the full result (incl. the recurring-patterns summary for multiple fights and a table of the benchmark players with their builds and import strings) as Markdown. A bare file name goes to `reports/` in the current directory (created if needed, git-ignored); a path with a directory, e.g. `--md ~/Desktop/raid.md`, is used as given.
 
 Options: `--top N` benchmark players (default 5, `0` = only absolute checks), `--gap 2.5` downtime threshold in seconds, `--no-cache`.
 
@@ -109,7 +110,7 @@ Damage and healing done never make something a fail – raid mode is about **who
 | Deaths | Who died when and to what, first death of each pull. On a wipe, deaths after the pull was lost don't count as fails (see below) |
 | Avoidable damage | Damage from an enemy ability that at most half of the non-tanks took. Shows hits, amount, share of the player's damage taken and how many players were hit |
 | Preparation | No flask, no food buff, no combat potion – only flagged if at least half the raid had one (detection is name-based) |
-| Interrupts | Kicks per player; kicked enemy spells that still went through |
+| Interrupts | Kicks per player, a pet's kick (e.g. Spell Lock) counts for its owner; kicked enemy spells that still went through |
 
 The report has four parts: a **fail overview** (one row per player, worst first), the **most common causes** across pulls (killing blows and avoidable abilities with who got hit), every fail **per player** with boss and pull, and a short summary **per pull**.
 
@@ -166,7 +167,7 @@ wcl-coach ui                  # opens http://localhost:8080 in your browser
    | Tode | Time, killing blow, the last hits before each death |
 
    On a wipe the numbers stop when the pull was lost (see raid mode). Damage and healing per ability are loaded when you pick the character – about 2 API points per pull, once.
-5. **Detail-Analyse** runs the single-player comparison against top parses (rotation, cooldowns, buffs, gear, stats) for that character – on demand, since it costs considerably more API points.
+5. **Detail-Analyse** runs the single-player comparison against top parses (rotation, cooldowns, buffs, gear, stats, talents) for that character – on demand, since it costs considerably more API points. Each pull lists the **builds** of the top players and yours: hero tree, a link to the Wowhead talent calculator and a button that copies the import string for the game.
 
 Every ability, buff and item is a Wowhead link: hovering shows the **original in-game tooltip** with icon and description. **DE / EN** in the header switches the tooltip language; with DE, ability names on the page are shown in German too.
 
@@ -182,6 +183,8 @@ Every ability, buff and item is a Wowhead link: hovering shows the **original in
 - **Secondary stats** are rating values at pull time (no procs). A deviation from top players is a hint to sim (Raidbots Top Gear / Droptimizer), not a rule – build and boss type shift weights. Field names are parsed by pattern, flat or nested under `stats`.
 - **Buff comparisons** only judge buffs the player applies themselves (detected from buff events and the pull snapshot). Auras from other classes, e.g. a shaman's *Earthliving Weapon*, depend on raid composition and are ignored, or flagged as low-priority "Raid-Buff" if top players always have them.
 - **Wipes:** analysis works, but there's no parse; benchmark comparisons still use kill logs from top players.
+- **Mythic+:** the top players come from runs of the same key level – without that, the rankings would list the highest keys first.
+- **Talents** (retail only): logs only contain talent IDs. Names and the node order for import strings come from [Raidbots' talent data](https://www.raidbots.com/static/data/live/talents.json), downloaded once a day into `~/.cache/wcl-coach`. Without it the analysis runs as usual, just without builds. Builds from a log of an older patch can include talents the current trees don't have – those get no import string.
 
 ## Extending with spec-specific rules
 
@@ -209,6 +212,7 @@ wcl_coach/
   api.py       OAuth client-credentials, GraphQL, disk cache, retry/backoff
   fetch.py     queries → dataclasses (Fight, Player, PlayerFight), top-N benchmark
   analysis.py  pure analyzers → Findings, SPEC_RULES hook
+  talents.py   talent builds: names from Raidbots' trees, in-game import strings
   raid.py      raid mode: deaths, avoidable damage, consumables, kicks for every player
   pipeline.py  fight selection and fetch→analyze loops shared by CLI and UI
   render.py    terminal + Markdown output

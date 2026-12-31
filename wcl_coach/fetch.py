@@ -11,6 +11,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from .api import WCLClient, WCLError
+from .talents import Build
 
 # --------------------------------------------------------------------- models
 
@@ -59,8 +60,12 @@ class PlayerFight:
     cast_events: list[dict] = field(default_factory=list)
     interrupts: int = 0
     combatant_info: dict | None = None  # stats + gear snapshot at pull
+    build: Build | None = None  # talents from combatant_info, filled when talent data is available
     rank_percent: float | None = None
     amount_per_s: float | None = None
+    group_place: tuple[int, int] | None = None  # (place, out of) among the same role in this fight
+    bracket: int | None = None  # Mythic+ only: WCL's ranking bracket of the key, for top players on the same level
+    key_level: int | None = None
 
     @property
     def duration_s(self) -> float:
@@ -273,14 +278,25 @@ query($code: String!) {
 }"""
 
 Q_TOP = """
-query($eid: Int!, $cls: String!, $spec: String!, $diff: Int!, $metric: CharacterRankingMetricType!) {
+query($eid: Int!, $cls: String!, $spec: String!, $diff: Int!, $metric: CharacterRankingMetricType!, $br: Int) {
   worldData {
     encounter(id: $eid) {
       name
-      characterRankings(className: $cls, specName: $spec, difficulty: $diff, metric: $metric)
+      characterRankings(className: $cls, specName: $spec, difficulty: $diff, metric: $metric, bracket: $br)
     }
   }
 }"""
+
+Q_PETS = """
+query($code: String!) {
+  reportData {
+    report(code: $code) {
+      masterData { actors(type: "Pet") { id petOwner } }
+    }
+  }
+}"""
+
+MYTHIC_PLUS = 10  # difficulty of a keystone run
 
 Q_FIGHT_ACTORS = """
 query($code: String!, $fid: [Int]!) {
@@ -373,6 +389,29 @@ class Fetcher:
                         return ch.get("rankPercent"), ch.get("amount")
         return None, None
 
+    @staticmethod
+    def keystone(rankings: dict) -> tuple[int | None, int | None]:
+        """(ranking bracket, key level) of a Mythic+ run from report.rankings. Raid brackets are
+        item levels – those keep the overall top players."""
+        for entry in (rankings or {}).get("data", []) or []:
+            if entry.get("difficulty") == MYTHIC_PLUS and entry.get("bracket") is not None:
+                return entry["bracket"], entry.get("bracketData")
+        return None, None
+
+    def group_place(self, code: str, fight: Fight, players: list[Player], me: Player) -> tuple[int, int] | None:
+        """(place, out of) among the players of the same role – by damage, healers by healing.
+        Same query as the raid totals of a whole pull, so after a raid analysis it comes from the cache."""
+        same = [p for p in players if p.role == me.role]
+        if len(same) < 2:
+            return None
+        v = {"code": code, "fid": [fight.id], "st": fight.start, "et": fight.end}
+        r = self.c.query(Q_RAID_TOTALS, v)["reportData"]["report"]
+        totals = {e["id"]: e.get("total", 0) for e in _entries(r["healing" if me.role == "healer" else "done"])
+                  if "id" in e}
+        if me.id not in totals:
+            return None
+        return 1 + sum(1 for p in same if totals.get(p.id, 0) > totals[me.id]), len(same)
+
     # -- player level --------------------------------------------------------
     def _paged_events(
         self, gql: str, variables: dict, fight: Fight, until: float | None = None, start: float | None = None
@@ -456,6 +495,12 @@ class Fetcher:
         abilities = (r.get("masterData") or {}).get("abilities") or []
         return {a["gameID"]: a.get("name") or str(a["gameID"]) for a in abilities if "gameID" in a}
 
+    def pet_owners(self, code: str) -> dict[int, int]:
+        """Pet actor ID -> owner's ID – a Felhunter's Spell Lock is its warlock's kick."""
+        r = self.c.query(Q_PETS, {"code": code})["reportData"]["report"]
+        actors = (r.get("masterData") or {}).get("actors") or []
+        return {a["id"]: a["petOwner"] for a in actors if a.get("petOwner")}
+
     def deaths(self, code: str, fight: Fight) -> list[dict]:
         return _entries(self.c.query(Q_DEATHS, {"code": code, "fid": [fight.id]})["reportData"]["report"]["deaths"])
 
@@ -467,10 +512,11 @@ class Fetcher:
         deaths: list[dict],
         until: float | None = None,
         ability_names: dict[int, str] | None = None,
+        pet_owners: dict[int, int] | None = None,
         chunk: int = 5,
     ) -> RaidFight:
         """Damage taken, buffs, casts, debuffs and totals of every player; everything except
-        interrupts stops at `until` (ms) if given."""
+        interrupts stops at `until` (ms) if given. Kicks of pets count for their owner."""
         rf = RaidFight(fight=fight, report_code=code, players=players, deaths=deaths,
                        ability_names=ability_names or {}, until=until)
         v = {"code": code, "fid": [fight.id], "st": fight.start, "et": until or fight.end}
@@ -496,8 +542,11 @@ class Fetcher:
             for e in self._side_events(code, fight, "Debuffs", "Friendlies", until)
             if e.get("type") in ("applydebuff", "removedebuff")
         ]
+        owners = pet_owners or {}
         rf.interrupts = [
-            e for e in self._side_events(code, fight, "Interrupts", "Friendlies") if e.get("type") == "interrupt"
+            {**e, "sourceID": owners.get(e.get("sourceID"), e.get("sourceID"))}
+            for e in self._side_events(code, fight, "Interrupts", "Friendlies")
+            if e.get("type") == "interrupt"
         ]
         if rf.interrupts:  # enemy casts are only needed to see which kickable casts went through
             kicked = {e.get("extraAbilityGameID") for e in rf.interrupts}
@@ -536,7 +585,9 @@ class Fetcher:
         metric = "hps" if p.role == "healer" else "dps"
         data = self.c.query(
             Q_TOP,
-            {"eid": f.encounter_id, "cls": p.class_name, "spec": p.spec, "diff": f.difficulty, "metric": metric},
+            # without a bracket, Mythic+ rankings put the highest keys first, whatever their damage
+            {"eid": f.encounter_id, "cls": p.class_name, "spec": p.spec, "diff": f.difficulty, "metric": metric,
+             "br": me.bracket},
             cache=False,  # rankings change over time
         )
         enc = (data.get("worldData") or {}).get("encounter") or {}

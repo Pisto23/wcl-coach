@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# a new push to the same PR/branch cancels the run that is still going
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install ruff==0.14.0
+      - run: ruff check --output-format=github .
+
+  test:
+    name: Tests (Python ${{ matrix.python }}${{ matrix.extras == 'dev' && ', no UI' || '' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        extras: ["dev,ui"]
+        include:
+          # NiceGUI is optional – the CLI must work without it
+          - python: "3.10"
+            extras: "dev"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[${{ matrix.extras }}]"
+      # test_ui.py skips itself when nicegui can't be imported – fail here instead of going green silently
+      - name: Check UI imports
+        if: contains(matrix.extras, 'ui')
+        run: python -c "import wcl_coach.ui"
+      - run: pytest -ra
+
+  build:
+    name: Build and install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - run: pip install build
+      - run: python -m build
+      - name: Install wheel in a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          whl=$(ls dist/*.whl)
+          "$RUNNER_TEMP/venv/bin/pip" install "${whl}[ui]"
+      # outside the checkout, so only the installed wheel can be imported
+      - name: Smoke test
+        working-directory: ${{ runner.temp }}
+        run: |
+          venv/bin/wcl-coach --help
+          venv/bin/wcl-coach ui --help
+          venv/bin/python -c "import wcl_coach.ui"
+          venv/bin/python -c "
+          import importlib.metadata as m, wcl_coach as w
+          v = m.version('wcl-coach')
+          assert v == w.__version__, f'pyproject.toml has {v}, wcl_coach/__init__.py has {w.__version__}'
+          print('version', v)
+          "

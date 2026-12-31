@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import unicodedata
 from collections import Counter
 
 from . import eggs as E
@@ -40,8 +41,36 @@ def _header(me: PlayerFight, n_tops: int) -> list[str]:
     return [
         f"{p.name} – {p.spec or '?'} {p.class_name or '?'} ({p.role or '?'})",
         f"{f.name} · {_fight_result(f)} · {int(f.duration_s // 60)}:{int(f.duration_s % 60):02d} · Report {me.report_code}#{f.id}",
-        f"Vergleich mit {n_tops} Top-Parses derselben Spec" if n_tops else "Kein Top-Vergleich (nur absolute Checks)",
+        f"Vergleich mit {n_tops} Top-Parses derselben Spec" + (f" auf +{me.key_level}" if me.key_level else "")
+        if n_tops else "Kein Top-Vergleich (nur absolute Checks)",
     ]
+
+
+def per_second(pf: PlayerFight) -> float:
+    """DPS, or HPS for healers – the ranked amount if WCL has one."""
+    total = pf.healing_done_total if pf.player.role == "healer" else pf.damage_done_total
+    return pf.amount_per_s or total / pf.duration_s
+
+
+def _players(me: PlayerFight, tops: list[PlayerFight], markdown: bool) -> list[str]:
+    """You and the benchmark players: amount, hero tree and a talent calculator link with the build."""
+    healer = me.player.role == "healer"
+    builds = any(pf.build for pf in (me, *tops))
+    rows = []
+    for pf in (me, *tops):
+        row = [f"{pf.player.name} (du)" if pf is me else pf.player.name, f"{per_second(pf):,.0f}"]
+        if builds:
+            url = pf.build.calc_url() if pf.build else None
+            row += [(pf.build.hero or "?") if pf.build else "–", (f"[öffnen]({url})" if markdown else url) if url else "–"]
+            if markdown:
+                row.append(f"`{pf.build.export}`" if url else "–")
+        if markdown:
+            row.append(f"`{pf.report_code}` #{pf.fight.id}")
+        rows.append(tuple(row))
+    head = ["Spieler", "HPS" if healer else "DPS"]
+    head += (["Heldentalente", "Talentrechner"] + (["Import-String"] if markdown else [])) if builds else []
+    head += ["Log"] if markdown else []
+    return _table(tuple(head), rows, markdown)
 
 
 def to_terminal(me: PlayerFight, tops: list[PlayerFight], findings: list[Finding]) -> str:
@@ -58,16 +87,15 @@ def to_terminal(me: PlayerFight, tops: list[PlayerFight], findings: list[Finding
 
     if not actionable:
         lines.append("Keine Auffälligkeiten gefunden – sauberer Pull. 👍")
-        return "\n".join(lines)
-
-    counts = Counter(f.severity for f in actionable)
-    lines.append(
-        b
-        + "Verbesserungspunkte ("
-        + ", ".join(f"{counts[s]}× {SEVERITY_LABEL[s]}" for s in (HIGH, MEDIUM, LOW) if counts[s])
-        + ")"
-        + r
-    )
+    else:
+        counts = Counter(f.severity for f in actionable)
+        lines.append(
+            b
+            + "Verbesserungspunkte ("
+            + ", ".join(f"{counts[s]}× {SEVERITY_LABEL[s]}" for s in (HIGH, MEDIUM, LOW) if counts[s])
+            + ")"
+            + r
+        )
     for i, f in enumerate(actionable, 1):
         col = _COLORS[f.severity] if c else ""
         lines.append(f"\n{i:>2}. {col}[{SEVERITY_LABEL[f.severity]}]{r} {b}{f.category}{r}: {f.title}")
@@ -75,6 +103,10 @@ def to_terminal(me: PlayerFight, tops: list[PlayerFight], findings: list[Finding
             lines.append(f"    {f.detail}")
         if f.tip:
             lines.append(f"    → {f.tip}")
+
+    if any(pf.build for pf in (me, *tops)):
+        lines += ["", b + "Builds" + r + " (der Teil nach /blizzard/ ist der Import-String fürs Spiel)"]
+        lines += _players(me, tops, markdown=False)
     return "\n".join(lines)
 
 
@@ -99,10 +131,7 @@ def to_markdown(me: PlayerFight, tops: list[PlayerFight], findings: list[Finding
             md.append(f"→ {f.tip}")
         md.append("")
     if tops:
-        md += ["## Benchmark-Spieler", ""]
-        for t in tops:
-            amt = f"{t.amount_per_s:,.0f}" if t.amount_per_s else "?"
-            md.append(f"- {t.player.name} – {amt} – report `{t.report_code}` fight {t.fight.id}")
+        md += ["## Benchmark-Spieler", ""] + _players(me, tops, markdown=True)
     return "\n".join(md) + "\n"
 
 
@@ -113,11 +142,16 @@ def _n(x: int) -> str:
     return str(x) if x else "–"
 
 
+def _width(text: str) -> int:
+    """Terminal columns – Korean and Chinese names take two per character."""
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in text)
+
+
 def _table(head: tuple[str, ...], rows: list[tuple[str, ...]], markdown: bool) -> list[str]:
     if markdown:
         return [f"| {' | '.join(head)} |", "|" + "---|" * len(head)] + [f"| {' | '.join(r)} |" for r in rows]
-    widths = [max(len(x) for x in col) for col in zip(head, *rows)]
-    return ["  " + "  ".join(x.ljust(w) for x, w in zip(row, widths)).rstrip() for row in (head, *rows)]
+    widths = [max(_width(x) for x in col) for col in zip(head, *rows)]
+    return ["  " + "  ".join(x + " " * (w - _width(x)) for x, w in zip(row, widths)).rstrip() for row in (head, *rows)]
 
 
 def raid_summary(title: str, reports: list[FightReport], only: set[str] | None = None, markdown: bool = False) -> str:
